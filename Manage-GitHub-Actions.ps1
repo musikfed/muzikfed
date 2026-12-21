@@ -17,7 +17,8 @@ param(
   [ValidateSet('Self','All')][string]$Scope = 'Self',
   [ValidateRange(1,720)][int]$OlderThanHours = 168,
   [ValidateRange(1,365)][int]$UnusedCacheDays = 14,
-  [ValidateRange(1,10000)][int]$MaxDeletes = 800,
+  [ValidateRange(1,10000)][int]$MaxDeletes = 60,
+  [ValidateRange(1,50)][int]$MaxErrors = 5,
   [ValidatePattern('^[A-Za-z0-9-]+$')][string]$Owner = 'musikfed',
   [string]$Repository = $env:GITHUB_REPOSITORY,
   [switch]$CleanUnusedCaches,
@@ -27,19 +28,27 @@ $ErrorActionPreference = 'Stop'
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
   throw 'GitHub CLI (gh) is required: https://cli.github.com/'
 }
+function Get-SafeStatus {
+  param($Output)
+  $message = ($Output | ForEach-Object { $_.ToString() }) -join ' '
+  if ($message -match 'HTTP\s+(\d{3})') { return "HTTP $($Matches[1])" }
+  if ($message -match 'Resource not accessible|permission|forbidden') { return 'PERMISSION_DENIED' }
+  if ($message -match 'rate limit') { return 'RATE_LIMITED' }
+  return 'API_ERROR'
+}
 function Get-ApiLines {
   param([string]$Endpoint, [string]$Query)
-  $lines = @(& gh api --paginate $Endpoint --jq $Query 2>$null)
+  $lines = @(& gh api --paginate $Endpoint --jq $Query 2>&1)
   if ($LASTEXITCODE -ne 0) {
-    throw "GitHub API read failed: $Endpoint (exit $LASTEXITCODE)"
+    throw "GitHub API read failed: $(Get-SafeStatus $lines)"
   }
   return $lines
 }
 function Remove-ApiItem {
   param([string]$Endpoint)
-  $null = & gh api -X DELETE $Endpoint --silent 2>$null
+  $response = @(& gh api -X DELETE $Endpoint --silent 2>&1)
   if ($LASTEXITCODE -ne 0) {
-    throw "GitHub API deletion failed: $Endpoint (exit $LASTEXITCODE)"
+    throw "GitHub API deletion failed: $(Get-SafeStatus $response)"
   }
   Start-Sleep -Milliseconds 350
 }
@@ -66,9 +75,11 @@ $foundCaches = 0
 $deletedCaches = 0
 $errors = 0
 $deletions = 0
+$attempts = 0
 foreach ($repo in $repos) {
-  if (-not $DryRun -and $deletions -ge $MaxDeletes) {
-    Write-Warning "Limit of $MaxDeletes deletions reached; remaining repositories are handled on a later run."
+  if ($errors -ge $MaxErrors) { Write-Warning "Error limit reached; remaining repositories skipped."; break }
+  if (-not $DryRun -and $attempts -ge $MaxDeletes) {
+    Write-Warning "Limit of $MaxDeletes delete attempts reached; remaining repositories are handled on a later run."
     break
   }
   Write-Host "---- $repo ----"
@@ -93,19 +104,23 @@ foreach ($repo in $repos) {
     }
     $foundRuns += $oldRuns.Count
     Write-Host "Completed runs older than cutoff: $($oldRuns.Count)"
+    $repoDeleteFailed = $false
     foreach ($runId in $oldRuns) {
       if ($DryRun) { continue }
-      if ($deletions -ge $MaxDeletes) { break }
+      if ($attempts -ge $MaxDeletes) { break }
       try {
+        $attempts++
         Remove-ApiItem -Endpoint "repos/$repo/actions/runs/$runId"
         $deletedRuns++
         $deletions++
       } catch {
         $errors++
-        Write-Warning $_.Exception.Message
+        Write-Warning "$repo : $($_.Exception.Message); skipping remaining deletions in this repository."
+        $repoDeleteFailed = $true
+        break
       }
     }
-    if ($CleanUnusedCaches -and ($DryRun -or $deletions -lt $MaxDeletes)) {
+    if (-not $repoDeleteFailed -and $CleanUnusedCaches -and ($DryRun -or $attempts -lt $MaxDeletes)) {
       $cacheRows = @(Get-ApiLines -Endpoint "repos/$repo/actions/caches?per_page=100&sort=last_accessed_at&direction=asc" -Query '.actions_caches[] | [.id, .last_accessed_at] | @tsv')
       $oldCaches = @()
       foreach ($row in $cacheRows) {
@@ -119,14 +134,16 @@ foreach ($repo in $repos) {
       Write-Host "Unused caches older than cutoff: $($oldCaches.Count)"
       foreach ($cacheId in $oldCaches) {
         if ($DryRun) { continue }
-        if ($deletions -ge $MaxDeletes) { break }
+        if ($attempts -ge $MaxDeletes) { break }
         try {
+          $attempts++
           Remove-ApiItem -Endpoint "repos/$repo/actions/caches/$cacheId"
           $deletedCaches++
           $deletions++
         } catch {
           $errors++
-          Write-Warning $_.Exception.Message
+          Write-Warning "$repo : $($_.Exception.Message); skipping remaining cache deletions."
+          break
         }
       }
     }
@@ -135,6 +152,6 @@ foreach ($repo in $repos) {
     Write-Warning "Skipping $repo : $($_.Exception.Message)"
   }
 }
-Write-Host "SUMMARY: runs found=$foundRuns, runs deleted=$deletedRuns; caches found=$foundCaches, caches deleted=$deletedCaches; errors=$errors"
+Write-Host "SUMMARY: runs found=$foundRuns, runs deleted=$deletedRuns; caches found=$foundCaches, caches deleted=$deletedCaches; errors=$errors; delete attempts=$attempts"
 if ($DryRun) { Write-Host 'PREVIEW ONLY. No items deleted.' }
 if ($errors -gt 0) { exit 1 }
