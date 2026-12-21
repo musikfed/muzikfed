@@ -2,7 +2,7 @@ name: PEGINELAB Actions housekeeping
 
 on:
   schedule:
-    - cron: '23 2 * * *'
+    - cron: '23 2 * * 0'
   workflow_dispatch:
     inputs:
       scope:
@@ -37,18 +37,19 @@ jobs:
       - name: Prune old workflow runs and caches
         shell: pwsh
         env:
-          GH_TOKEN: ${{ (github.event_name == 'workflow_dispatch' && inputs.scope == 'All') && secrets.ACTIONS_CLEANUP_TOKEN || github.token }}
+          GH_TOKEN: ${{ (github.event_name == 'schedule' || inputs.scope == 'All') && secrets.ACTIONS_CLEANUP_TOKEN || github.token }}
           GH_PROMPT_DISABLED: '1'
           GH_PAGER: cat
           HAS_ALL_REPOS_TOKEN: ${{ secrets.ACTIONS_CLEANUP_TOKEN != '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
-          SCOPE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'Self' }}
+          SCOPE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'All' }}
         run: |
           $scope = $env:SCOPE_INPUT
           $dryRun = $env:DRY_RUN_INPUT -eq 'true'
           if ($scope -eq 'All' -and $env:HAS_ALL_REPOS_TOKEN -ne 'true') {
             throw 'All mode needs ACTIONS_CLEANUP_TOKEN with Actions:write on selected repos.'
           }
-          Write-Host "Cleanup scope: $scope"
-          ./Manage-GitHub-Actions.ps1 -Scope $scope -OlderThanHours 168 -CleanUnusedCaches -UnusedCacheDays 14 -MaxDeletes 60 -MaxErrors 5 -DryRun:$dryRun
+          $budget = if ($scope -eq 'All') { 120 } else { 60 }
+          Write-Host "Cleanup scope: $scope; delete attempt budget: $budget"
+          ./Manage-GitHub-Actions.ps1 -Scope $scope -OlderThanHours 168 -CleanUnusedCaches -UnusedCacheDays 14 -MaxDeletes $budget -MaxErrors 5 -DryRun:$dryRun
