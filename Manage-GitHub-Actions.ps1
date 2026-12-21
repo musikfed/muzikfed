@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Clean finished GitHub Actions runs older than 48 hours across musikfed repos.
+  Clean finished GitHub Actions runs older than seven days (MyHR: 30 days) across musikfed repos.
 .DESCRIPTION
   Deletes only finished runs (including their run logs/artifacts) and optionally
   caches unused for 14 days. Never deletes source code, workflow YAML, Git
@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
   [ValidateSet('Self','All')][string]$Scope = 'Self',
-  [ValidateRange(1,720)][int]$OlderThanHours = 48,
+  [ValidateRange(1,720)][int]$OlderThanHours = 168,
   [ValidateRange(1,365)][int]$UnusedCacheDays = 14,
   [ValidateRange(1,10000)][int]$MaxDeletes = 800,
   [ValidatePattern('^[A-Za-z0-9-]+$')][string]$Owner = 'musikfed',
@@ -75,7 +75,12 @@ foreach ($repo in $repos) {
   try {
     # GitHub caps filtered run searches at 1,000 results. Subsequent jobs
     # continue removing the backlog after each sweep.
-    $runsEndpoint = "repos/$repo/actions/runs?status=completed&created=$createdFilter&per_page=100"
+    # MyHR needs a longer diagnostic history. Never shorten the global cutoff.
+    $repoHours = if ($repo -ieq "$Owner/myhr") { [Math]::Max($OlderThanHours, 720) } else { $OlderThanHours }
+    $repoCutoff = (Get-Date).ToUniversalTime().AddHours(-$repoHours)
+    $repoCreatedFilter = [Uri]::EscapeDataString('<' + $repoCutoff.ToString('yyyy-MM-ddTHH:mm:ssZ'))
+    Write-Host "Run retention for $repo : $repoHours hours"
+    $runsEndpoint = "repos/$repo/actions/runs?status=completed&created=$repoCreatedFilter&per_page=100"
     $rows = @(Get-ApiLines -Endpoint $runsEndpoint -Query '.workflow_runs[] | [.id, .updated_at] | @tsv')
     $oldRuns = @()
     foreach ($row in $rows) {
@@ -84,7 +89,7 @@ foreach ($repo in $repos) {
       try { $lastUpdated = [DateTimeOffset]::Parse($parts[1]).UtcDateTime }
       catch { continue }
       # A long job that finished recently must survive even if created days ago.
-      if ($lastUpdated -lt $cutoff) { $oldRuns += $parts[0] }
+      if ($lastUpdated -lt $repoCutoff) { $oldRuns += $parts[0] }
     }
     $foundRuns += $oldRuns.Count
     Write-Host "Completed runs older than cutoff: $($oldRuns.Count)"
