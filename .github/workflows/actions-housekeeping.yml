@@ -5,6 +5,13 @@ on:
     - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
+      scope:
+        description: 'Self: cleanup this repository; All: requires authorized cleanup token'
+        type: choice
+        options:
+          - Self
+          - All
+        default: Self
       dry_run:
         description: 'Preview only (nothing deleted)'
         type: boolean
@@ -21,26 +28,27 @@ concurrency:
 
 jobs:
   cleanup:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
       - name: Checkout housekeeping script
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Prune old workflow runs and caches
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.ACTIONS_CLEANUP_TOKEN || github.token }}
+          GH_TOKEN: ${{ (github.event_name == 'workflow_dispatch' && inputs.scope == 'All') && secrets.ACTIONS_CLEANUP_TOKEN || github.token }}
           GH_PROMPT_DISABLED: '1'
           GH_PAGER: cat
           HAS_ALL_REPOS_TOKEN: ${{ secrets.ACTIONS_CLEANUP_TOKEN != '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          SCOPE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'Self' }}
         run: |
-          $scope = if ($env:HAS_ALL_REPOS_TOKEN -eq 'true') { 'All' } else { 'Self' }
+          $scope = $env:SCOPE_INPUT
           $dryRun = $env:DRY_RUN_INPUT -eq 'true'
-          Write-Host "Cleanup scope: $scope"
-          if ($scope -eq 'Self') {
-            Write-Host 'For all repos, configure ACTIONS_CLEANUP_TOKEN with Actions:write access.'
+          if ($scope -eq 'All' -and $env:HAS_ALL_REPOS_TOKEN -ne 'true') {
+            throw 'All mode needs ACTIONS_CLEANUP_TOKEN with Actions:write on selected repos.'
           }
-          ./Manage-GitHub-Actions.ps1 -Scope $scope -OlderThanHours 168 -CleanUnusedCaches -UnusedCacheDays 14 -MaxDeletes 800 -DryRun:$dryRun
+          Write-Host "Cleanup scope: $scope"
+          ./Manage-GitHub-Actions.ps1 -Scope $scope -OlderThanHours 168 -CleanUnusedCaches -UnusedCacheDays 14 -MaxDeletes 60 -MaxErrors 5 -DryRun:$dryRun
