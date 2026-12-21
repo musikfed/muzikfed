@@ -65,93 +65,112 @@ if ($Scope -eq 'Self') {
 }
 $cutoff = (Get-Date).ToUniversalTime().AddHours(-$OlderThanHours)
 $cacheCutoff = (Get-Date).ToUniversalTime().AddDays(-$UnusedCacheDays)
-$createdFilter = [Uri]::EscapeDataString('<' + $cutoff.ToString('yyyy-MM-ddTHH:mm:ssZ'))
 Write-Host "Housekeeping scope: $Scope; repositories: $($repos.Count); dry-run: $([bool]$DryRun)"
-Write-Host "Finished runs last updated before UTC $($cutoff.ToString('u')) will be deleted."
+Write-Host "Finished runs last updated before UTC $($cutoff.ToString('u')) will be deleted (MyHR uses at least 30 days)."
 if ($CleanUnusedCaches) { Write-Host "Caches last accessed before UTC $($cacheCutoff.ToString('u')) will be deleted." }
 $foundRuns = 0
 $deletedRuns = 0
 $foundCaches = 0
 $deletedCaches = 0
 $errors = 0
-$deletions = 0
 $attempts = 0
-foreach ($repo in $repos) {
-  if ($errors -ge $MaxErrors) { Write-Warning "Error limit reached; remaining repositories skipped."; break }
-  if (-not $DryRun -and $attempts -ge $MaxDeletes) {
-    Write-Warning "Limit of $MaxDeletes delete attempts reached; remaining repositories are handled on a later run."
-    break
+$scanned = 0
+$queues = [System.Collections.Generic.List[object]]::new()
+
+function Get-OldIds {
+  param([object[]]$Rows, [datetime]$Before)
+  $eligible = foreach ($row in $Rows) {
+    $parts = $row -split '\t'
+    if ($parts.Count -lt 2 -or $parts[0] -notmatch '^\d+$') { continue }
+    try { $stamp = [DateTimeOffset]::Parse($parts[1]).UtcDateTime }
+    catch { continue }
+    if ($stamp -lt $Before) { [pscustomobject]@{ Id = $parts[0]; Stamp = $stamp } }
   }
+  $eligible | Sort-Object Stamp | ForEach-Object { $_.Id }
+}
+
+# Discover candidates in every accessible repository before spending the deletion budget.
+# GitHub caps filtered run searches at 1,000 results; repeated sweeps drain the backlog.
+foreach ($repo in $repos) {
+  if ($errors -ge $MaxErrors) { Write-Warning 'Error limit reached; remaining repositories skipped.'; break }
   Write-Host "---- $repo ----"
+  $scanned++
+  $repoHours = if ($repo -ieq "$Owner/myhr") { [Math]::Max($OlderThanHours, 720) } else { $OlderThanHours }
+  $repoCutoff = (Get-Date).ToUniversalTime().AddHours(-$repoHours)
+  $repoCreatedFilter = [Uri]::EscapeDataString('<' + $repoCutoff.ToString('yyyy-MM-ddTHH:mm:ssZ'))
+  Write-Host "Run retention for $repo : $repoHours hours"
+  $items = [System.Collections.Generic.Queue[object]]::new()
   try {
-    # GitHub caps filtered run searches at 1,000 results. Subsequent jobs
-    # continue removing the backlog after each sweep.
-    # MyHR needs a longer diagnostic history. Never shorten the global cutoff.
-    $repoHours = if ($repo -ieq "$Owner/myhr") { [Math]::Max($OlderThanHours, 720) } else { $OlderThanHours }
-    $repoCutoff = (Get-Date).ToUniversalTime().AddHours(-$repoHours)
-    $repoCreatedFilter = [Uri]::EscapeDataString('<' + $repoCutoff.ToString('yyyy-MM-ddTHH:mm:ssZ'))
-    Write-Host "Run retention for $repo : $repoHours hours"
     $runsEndpoint = "repos/$repo/actions/runs?status=completed&created=$repoCreatedFilter&per_page=100"
     $rows = @(Get-ApiLines -Endpoint $runsEndpoint -Query '.workflow_runs[] | [.id, .updated_at] | @tsv')
-    $oldRuns = @()
-    foreach ($row in $rows) {
-      $parts = $row -split '\t'
-      if ($parts.Count -lt 2 -or $parts[0] -notmatch '^\d+$') { continue }
-      try { $lastUpdated = [DateTimeOffset]::Parse($parts[1]).UtcDateTime }
-      catch { continue }
-      # A long job that finished recently must survive even if created days ago.
-      if ($lastUpdated -lt $repoCutoff) { $oldRuns += $parts[0] }
-    }
+    $oldRuns = @(Get-OldIds -Rows $rows -Before $repoCutoff)
     $foundRuns += $oldRuns.Count
     Write-Host "Completed runs older than cutoff: $($oldRuns.Count)"
-    $repoDeleteFailed = $false
-    foreach ($runId in $oldRuns) {
-      if ($DryRun) { continue }
-      if ($attempts -ge $MaxDeletes) { break }
-      try {
-        $attempts++
-        Remove-ApiItem -Endpoint "repos/$repo/actions/runs/$runId"
-        $deletedRuns++
-        $deletions++
-      } catch {
-        $errors++
-        Write-Warning "$repo : $($_.Exception.Message); skipping remaining deletions in this repository."
-        $repoDeleteFailed = $true
-        break
-      }
-    }
-    if (-not $repoDeleteFailed -and $CleanUnusedCaches -and ($DryRun -or $attempts -lt $MaxDeletes)) {
-      $cacheRows = @(Get-ApiLines -Endpoint "repos/$repo/actions/caches?per_page=100&sort=last_accessed_at&direction=asc" -Query '.actions_caches[] | [.id, .last_accessed_at] | @tsv')
-      $oldCaches = @()
-      foreach ($row in $cacheRows) {
-        $parts = $row -split '\t'
-        if ($parts.Count -lt 2 -or $parts[0] -notmatch '^\d+$') { continue }
-        try { $lastAccessed = [DateTimeOffset]::Parse($parts[1]).UtcDateTime }
-        catch { continue }
-        if ($lastAccessed -lt $cacheCutoff) { $oldCaches += $parts[0] }
-      }
-      $foundCaches += $oldCaches.Count
-      Write-Host "Unused caches older than cutoff: $($oldCaches.Count)"
-      foreach ($cacheId in $oldCaches) {
-        if ($DryRun) { continue }
-        if ($attempts -ge $MaxDeletes) { break }
-        try {
-          $attempts++
-          Remove-ApiItem -Endpoint "repos/$repo/actions/caches/$cacheId"
-          $deletedCaches++
-          $deletions++
-        } catch {
-          $errors++
-          Write-Warning "$repo : $($_.Exception.Message); skipping remaining cache deletions."
-          break
-        }
-      }
+    foreach ($id in $oldRuns) {
+      $items.Enqueue([pscustomobject]@{ Kind = 'run'; Id = $id })
     }
   } catch {
     $errors++
     Write-Warning "Skipping $repo : $($_.Exception.Message)"
+    continue
+  }
+  if ($CleanUnusedCaches) {
+    try {
+      $cacheRows = @(Get-ApiLines -Endpoint "repos/$repo/actions/caches?per_page=100&sort=last_accessed_at&direction=asc" -Query '.actions_caches[] | [.id, .last_accessed_at] | @tsv')
+      $oldCaches = @(Get-OldIds -Rows $cacheRows -Before $cacheCutoff)
+      $foundCaches += $oldCaches.Count
+      Write-Host "Unused caches older than cutoff: $($oldCaches.Count)"
+      foreach ($id in $oldCaches) {
+        $items.Enqueue([pscustomobject]@{ Kind = 'cache'; Id = $id })
+      }
+    } catch {
+      $errors++
+      Write-Warning "$repo : cache listing failed: $($_.Exception.Message)"
+    }
+  }
+  if ($items.Count -gt 0) {
+    $queues.Add([pscustomobject]@{ Repo = $repo; Items = $items; Blocked = $false; Removed = 0 })
   }
 }
-Write-Host "SUMMARY: runs found=$foundRuns, runs deleted=$deletedRuns; caches found=$foundCaches, caches deleted=$deletedCaches; errors=$errors; delete attempts=$attempts"
+
+# Round robin: at most one deletion per repository in each pass.
+# Rotate the starting position by workflow run number to prevent starvation
+# even if the repository count eventually exceeds the global budget.
+if (-not $DryRun -and $queues.Count -gt 0) {
+  $rotation = 0
+  [long]$sequence = 0
+  if ([long]::TryParse($env:GITHUB_RUN_NUMBER, [ref]$sequence)) {
+    $rotation = [int]($sequence % $queues.Count)
+  }
+  while ($attempts -lt $MaxDeletes -and $errors -lt $MaxErrors) {
+    $didWork = $false
+    for ($i = 0; $i -lt $queues.Count; $i++) {
+      if ($attempts -ge $MaxDeletes -or $errors -ge $MaxErrors) { break }
+      $q = $queues[($rotation + $i) % $queues.Count]
+      if ($q.Blocked -or $q.Items.Count -eq 0) { continue }
+      $didWork = $true
+      $item = $q.Items.Dequeue()
+      $repo = $q.Repo
+      $kindPath = if ($item.Kind -eq 'run') { 'runs' } else { 'caches' }
+      try {
+        $attempts++
+        Remove-ApiItem -Endpoint "repos/$repo/actions/$kindPath/$($item.Id)"
+        if ($item.Kind -eq 'run') { $deletedRuns++ } else { $deletedCaches++ }
+        $q.Removed++
+      } catch {
+        $errors++
+        $q.Blocked = $true
+        Write-Warning "$repo : $($_.Exception.Message); skipping remaining deletions in this repository."
+      }
+    }
+    if (-not $didWork) { break }
+  }
+  if ($errors -ge $MaxErrors) { Write-Warning 'Error limit reached; deletion stopped.' }
+  if ($attempts -ge $MaxDeletes) { Write-Warning "Limit of $MaxDeletes delete attempts reached; remaining history will be handled in later sweeps." }
+  foreach ($q in $queues) {
+    Write-Host "RESULT: $($q.Repo) deleted=$($q.Removed); candidates remaining=$($q.Items.Count); blocked=$($q.Blocked)"
+  }
+}
+Write-Host "SUMMARY: repositories scanned=$scanned/$($repos.Count); runs found=$foundRuns, runs deleted=$deletedRuns; caches found=$foundCaches, caches deleted=$deletedCaches; errors=$errors; delete attempts=$attempts"
 if ($DryRun) { Write-Host 'PREVIEW ONLY. No items deleted.' }
 if ($errors -gt 0) { exit 1 }
