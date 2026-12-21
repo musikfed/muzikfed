@@ -11,7 +11,14 @@ on:
         options:
           - Self
           - All
-        default: Self
+        default: All
+      cleanup_mode:
+        description: 'Regular: 120 global attempts; Deep: up to 1000 manual attempts'
+        type: choice
+        options:
+          - Regular
+          - Deep
+        default: Regular
       dry_run:
         description: 'Preview only (nothing deleted)'
         type: boolean
@@ -29,7 +36,7 @@ concurrency:
 jobs:
   cleanup:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.cleanup_mode == 'Deep' && 25 || 8 }}
     steps:
       - name: Checkout housekeeping script
         uses: actions/checkout@v6
@@ -43,6 +50,7 @@ jobs:
           HAS_ALL_REPOS_TOKEN: ${{ secrets.ACTIONS_CLEANUP_TOKEN != '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          CLEANUP_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.cleanup_mode || 'Regular' }}
           SCOPE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'All' }}
         run: |
           $scope = $env:SCOPE_INPUT
@@ -50,6 +58,6 @@ jobs:
           if ($scope -eq 'All' -and $env:HAS_ALL_REPOS_TOKEN -ne 'true') {
             throw 'All mode needs ACTIONS_CLEANUP_TOKEN with Actions:write on selected repos.'
           }
-          $budget = if ($scope -eq 'All') { 120 } else { 60 }
-          Write-Host "Cleanup scope: $scope; delete attempt budget: $budget"
+          $budget = if ($env:CLEANUP_MODE -eq 'Deep') { 1000 } elseif ($scope -eq 'All') { 120 } else { 60 }
+          Write-Host "Cleanup scope: $scope; mode: $($env:CLEANUP_MODE); delete attempt budget: $budget"
           ./Manage-GitHub-Actions.ps1 -Scope $scope -OlderThanHours 168 -CleanUnusedCaches -UnusedCacheDays 14 -MaxDeletes $budget -MaxErrors 5 -DryRun:$dryRun
