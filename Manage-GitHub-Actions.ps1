@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Clean finished GitHub Actions runs older than seven days (MyHR: 30 days) across musikfed repos.
+  Clean finished GitHub Actions runs older than seven days (MyHR/MEHR: 90 days) across musikfed repos.
 .DESCRIPTION
   Deletes only finished runs (including their run logs/artifacts) and optionally
   caches unused for 14 days. Never deletes source code, workflow YAML, Git
@@ -66,7 +66,7 @@ if ($Scope -eq 'Self') {
 $cutoff = (Get-Date).ToUniversalTime().AddHours(-$OlderThanHours)
 $cacheCutoff = (Get-Date).ToUniversalTime().AddDays(-$UnusedCacheDays)
 Write-Host "Housekeeping scope: $Scope; repositories: $($repos.Count); dry-run: $([bool]$DryRun)"
-Write-Host "Finished runs last updated before UTC $($cutoff.ToString('u')) will be deleted (MyHR uses at least 30 days)."
+Write-Host "Finished runs last updated before UTC $($cutoff.ToString('u')) will be deleted (MyHR and MEHR use at least 90 days)."
 if ($CleanUnusedCaches) { Write-Host "Caches last accessed before UTC $($cacheCutoff.ToString('u')) will be deleted." }
 $foundRuns = 0
 $deletedRuns = 0
@@ -95,7 +95,7 @@ foreach ($repo in $repos) {
   if ($errors -ge $MaxErrors) { Write-Warning 'Error limit reached; remaining repositories skipped.'; break }
   Write-Host "---- $repo ----"
   $scanned++
-  $repoHours = if ($repo -ieq "$Owner/myhr") { [Math]::Max($OlderThanHours, 720) } else { $OlderThanHours }
+  $repoHours = if ($repo -ieq "$Owner/myhr" -or $repo -ieq "$Owner/mehr") { [Math]::Max($OlderThanHours, 2160) } else { $OlderThanHours }
   $repoCutoff = (Get-Date).ToUniversalTime().AddHours(-$repoHours)
   $repoCreatedFilter = [Uri]::EscapeDataString('<' + $repoCutoff.ToString('yyyy-MM-ddTHH:mm:ssZ'))
   Write-Host "Run retention for $repo : $repoHours hours"
